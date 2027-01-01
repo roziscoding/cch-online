@@ -242,8 +242,99 @@ test("TV mostra a carta comum no voto popular sem revelar mãos ou votos", () =>
   expect(screen.voted).toBeUndefined()
 })
 
-function setup() {
-  const server = serve(0)
+function playAll(room: Room, players = room.players) {
+  for (const p of players) {
+    if (p !== room.judge && !p.answer.length)
+      room.act(p, { type: "play", cards: p.hand.slice(0, count(room.prompt!)).map(c => c.id) })
+  }
+}
+
+function drop(room: Room, player: Room["players"][number]) {
+  player.online = false
+  room.skip(player)
+}
+
+test("quem cai é pulado sem perder pontos nem mão e volta pelo apelido", () => {
+  const room = new Room("TESTE", "vote")
+  const [a, b, c, d] = ["A", "B", "C", "D"].map(n => room.join(n))
+  room.act(a, { type: "start" })
+  d.points = 3
+  const hand = [...d.hand]
+  expect(() => room.join("d")).toThrow("em uso")
+  playAll(room, [a, b, c])
+  expect(room.phase).toBe("play")
+  drop(room, d)
+  expect(room.phase).toBe("vote")
+  expect(room.round).toBe(1)
+  expect(room.entries).toHaveLength(3)
+  for (const p of [a, b, c]) room.act(p, { type: "vote", choice: room.entries.indexOf(p === a ? b : a) })
+  expect(room.phase).toBe("result")
+  expect(room.join("d")).toBe(d)
+  expect(d).toMatchObject({ points: 3, online: true, away: false, hand })
+  room.act(a, { type: "next" })
+  playAll(room, [a, b, c])
+  expect(room.phase).toBe("play")
+  playAll(room)
+  expect(room.entries).toHaveLength(4)
+})
+
+test("quedas que deixam menos de três pausam a partida sem zerar o placar", () => {
+  const room = new Room("TESTE", "vote")
+  const [a, b, c] = ["A", "B", "C"].map(n => room.join(n))
+  room.act(a, { type: "start" })
+  a.points = 2
+  drop(room, b)
+  drop(room, c)
+  playAll(room, [a])
+  expect(room.phase).toBe("play")
+  room.reconnect(b)
+  playAll(room, [b])
+  expect(room.phase).toBe("vote")
+  room.act(a, { type: "vote", choice: room.entries.indexOf(b) })
+  room.act(b, { type: "vote", choice: room.entries.indexOf(a) })
+  expect(a.points).toBe(3)
+  expect(() => room.act(a, { type: "next" })).toThrow("3 pessoas")
+  room.reconnect(c)
+  room.act(a, { type: "next" })
+  expect(room.round).toBe(2)
+})
+
+test("juiz ausente passa a vez sem repetir juízes", () => {
+  for (const voting of [false, true]) {
+    const room = new Room("TESTE", "judge")
+    const [a, b, c, d] = ["A", "B", "C", "D"].map(n => room.join(n))
+    room.act(a, { type: "start" })
+    if (voting) playAll(room)
+    drop(room, a)
+    expect(room).toMatchObject({ phase: "play", round: 2 })
+    expect(room.judge).toBe(b)
+    drop(room, b)
+    expect(room.judge).toBe(b)
+    room.reconnect(a)
+    expect(room.judge).toBe(c)
+    playAll(room, [a, d])
+    room.act(c, { type: "vote", choice: 0 })
+    room.act(a, { type: "next" })
+    expect(room.judge).toBe(d)
+  }
+})
+
+test("anfitrião ausente cede o comando e o recupera ao voltar", () => {
+  const room = new Room("TESTE", "vote", false, true)
+  const [a, b] = ["A", "B"].map(n => room.join(n))
+  for (const n of ["C", "D"]) room.join(n)
+  room.act(a, { type: "favorHost" })
+  drop(room, a)
+  expect(room.view(b).host).toBe(true)
+  expect(room.view().players.map(p => p.host)).toEqual([false, true, false, false])
+  room.act(b, { type: "start" })
+  room.reconnect(a)
+  expect(room.view(a).host).toBe(true)
+  expect(room.view(b).host).toBe(false)
+})
+
+function setup(grace?: number) {
+  const server = serve(0, grace)
   const connections: WebSocket[] = []
   function client(message: object) {
     const ws = new WebSocket("ws://localhost:" + server.port + "/ws")
@@ -354,6 +445,34 @@ test("Party mostra a carta comum na TV e nos celulares durante a escolha e a vot
     expect((await voting).entries[0].prompt).toBe(screen.prompt)
     expect((await publicVote).entries[0].prompt).toBe(screen.prompt)
     second.ws.close()
+  } finally {
+    await close()
+  }
+})
+
+test("queda longa mantém a vaga, pontos e mão", async () => {
+  const { client, close } = setup(50)
+  try {
+    const a = client({ type: "create", name: "A", mode: "vote" })
+    const { code } = await a.waitFor("lobby")
+    for (const name of ["B", "C"]) await client({ type: "join", name, code }).waitFor("lobby")
+    const d = client({ type: "join", name: "D", code })
+    await d.waitFor("lobby")
+    const playing = d.waitFor("play")
+    a.ws.send(JSON.stringify({ type: "start" }))
+    const { hand, token } = await playing
+    const away = a.waitFor("play", s => s.players[3].away)
+    d.ws.close()
+    expect((await away).players).toHaveLength(4)
+    const byName = client({ type: "join", name: "D", code })
+    const back = await byName.waitFor("play")
+    expect(back.hand).toEqual(hand)
+    expect(back.players[3]).toMatchObject({ online: true, away: false })
+    const awayAgain = a.waitFor("play", s => s.players[3].away)
+    byName.ws.close()
+    await awayAgain
+    const resumed = client({ type: "resume", code, token })
+    expect((await resumed.waitFor("play")).hand).toEqual(hand)
   } finally {
     await close()
   }

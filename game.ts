@@ -24,6 +24,8 @@ export class Player {
   vote?: number
   points = 0
   online = true
+  /** Caiu há tempo suficiente para a partida seguir sem esperar. A vaga continua guardada. */
+  away = false
 
   constructor(readonly name: string, readonly bot = false) {}
 }
@@ -53,6 +55,7 @@ export class Room {
   private prompts: Prompt[] = []
   private deck: Card[] = []
   private favorHost = false
+  private lastJudge?: Player
 
   readonly party: boolean
 
@@ -60,18 +63,44 @@ export class Room {
     this.party = !mode
   }
 
+  get host(): Player | undefined {
+    return this.players.find(p => !p.bot && !p.away) ?? this.players[0]
+  }
+
+  private get active() {
+    return this.players.filter(p => !p.away)
+  }
+
   join(name: string, bot = false) {
+    if (!name || name.length > 20) throw Error("Use um apelido de até 20 caracteres.")
+    const sameName = (p: Player) => p.name.toLowerCase() === name.toLowerCase()
+    const existing = this.players.find(sameName)
+    if (existing) {
+      if (existing.online) throw Error("Esse apelido já está em uso. Se for você, tente de novo em instantes.")
+      this.reconnect(existing)
+      return existing
+    }
     if (this.phase !== "lobby") throw Error("A partida já começou.")
     if (this.players.length >= 12) throw Error("A sala está cheia.")
-    if (!name || name.length > 20) throw Error("Use um apelido de até 20 caracteres.")
-    if (this.players.some(p => p.name.toLowerCase() === name.toLowerCase()))
-      throw Error("Esse apelido já está em uso.")
     const player = new Player(name, bot)
     this.players.push(player)
     return player
   }
 
+  reconnect(player: Player) {
+    player.online = true
+    player.away = false
+    this.advance()
+  }
+
+  /** Segue a partida sem esperar por quem caiu, mantendo vaga, mão e pontos. */
+  skip(player: Player) {
+    player.away = true
+    this.advance()
+  }
+
   leave(player: Player) {
+    if (player === this.lastJudge) this.lastJudge = this.players[this.players.indexOf(player) - 1]
     this.players = this.players.filter(p => p !== player)
     if (this.players[0]?.bot) {
       const next = this.players.findIndex(p => !p.bot)
@@ -97,6 +126,7 @@ export class Room {
     this.entries = []
     this.winners = []
     this.judge = undefined
+    this.lastJudge = undefined
     this.prompt = undefined
     for (const p of this.players) {
       p.points = 0
@@ -112,7 +142,9 @@ export class Room {
     this.entries = []
     this.winners = []
     if (this.mode === "judge") {
-      this.judge = this.players[(this.round - 1) % this.players.length]
+      const next = this.players.indexOf(this.lastJudge!) + 1
+      const order = [...this.players.slice(next), ...this.players.slice(0, next)]
+      this.judge = this.lastJudge = order.find(p => !p.away) ?? order[0]
     }
     if (!this.prompts.length) this.prompts = shuffle([...black])
     this.prompt = this.prompts.pop()!
@@ -137,6 +169,56 @@ export class Room {
     }
   }
 
+  /** Avança a fase quando ninguém presente falta jogar ou votar. */
+  private advance() {
+    if (this.phase !== "play" && this.phase !== "vote") return
+    if (this.judge?.away) {
+      if (this.active.length >= 3) this.beginRound()
+      return
+    }
+    if (this.phase === "play") {
+      const participants = this.players.filter(p => p !== this.judge)
+      const answered = participants.filter(p => p.answer.length)
+      if (answered.length >= 2 && participants.every(p => p.away || p.answer.length)) this.openVoting(answered)
+      return
+    }
+    const voters = this.judge ? [this.judge] : this.active
+    if (voters.length && voters.every(p => p.vote !== undefined)) this.score()
+  }
+
+  private openVoting(answered: Player[]) {
+    this.entries = shuffle(answered)
+    this.history.push({
+      round: this.round,
+      judge: this.judge?.name,
+      entries: this.entries.map(player => ({
+        name: player.name, prompt: this.prompt!.text,
+        answers: player.answer.map(card => card.text), winner: false,
+      })),
+    })
+    this.phase = "vote"
+    for (const bot of this.players) {
+      if (!bot.bot || (this.judge && bot !== this.judge)) continue
+      const options = this.entries.filter(entry => entry !== bot)
+      const favorite = this.favorHost && options.find(entry => entry === this.host)
+      const target = favorite || options[Math.floor(Math.random() * options.length)]
+      this.act(bot, { type: "vote", choice: this.entries.indexOf(target) })
+    }
+  }
+
+  private score() {
+    const scores = this.entries.map((_, i) => this.players.filter(player => player.vote === i).length)
+    const high = Math.max(...scores)
+    this.winners = this.entries.filter((_, i) => scores[i] === high)
+    this.history.at(-1)!.entries.forEach((entry, i) => {
+      entry.votes = scores[i]
+      entry.winner = entry.votes === high
+    })
+    for (const winner of this.winners) winner.points++
+    if (!this.unlimited && this.winners.some(w => w.points >= 5)) this.finish()
+    else this.phase = "result"
+  }
+
   private finish() {
     this.phase = "end"
     this.standings = this.players.map(p => ({ name: p.name, points: p.points }))
@@ -146,7 +228,8 @@ export class Room {
   act(p: Player, action: Action) {
     const { type, cards, choice } = action
     if (!this.players.includes(p)) throw Error("Você saiu da sala.")
-    if (this.dev && p === this.players[0]) {
+    const host = this.host
+    if (this.dev && p === host) {
       if (type === "addBot" && this.phase === "lobby") {
         const names = shuffle(["Bia", "Zeca", "Léo", "Nina", "Duda", "Rafa", "Lia", "Juca", "Malu", "Nico", "Beto", "Gabi"])
         const name = names.find(n => !this.players.some(p => p.name.toLowerCase() === n.toLowerCase()))
@@ -159,27 +242,27 @@ export class Room {
         return
       }
     }
-    if (type === "limit" && this.phase === "lobby" && p === this.players[0] && typeof action.unlimited === "boolean") {
+    if (type === "limit" && this.phase === "lobby" && p === host && typeof action.unlimited === "boolean") {
       this.unlimited = action.unlimited
       return
     }
-    if (type === "finish" && this.unlimited && this.phase === "result" && p === this.players[0]) {
+    if (type === "finish" && this.unlimited && this.phase === "result" && p === host) {
       this.finish()
       return
     }
-    if (type === "mode" && this.party && this.phase === "lobby" && p === this.players[0] &&
+    if (type === "mode" && this.party && this.phase === "lobby" && p === host &&
         (action.mode === "vote" || action.mode === "judge")) {
       this.mode = action.mode
       return
     }
     if (type === "start" || type === "next" || type === "restart") {
       const expected = { start: "lobby", next: "result", restart: "end" }[type]
-      if (this.phase !== expected || p !== this.players[0]) throw Error("Aguarde quem criou a sala.")
+      if (this.phase !== expected || p !== host) throw Error("Aguarde quem criou a sala.")
       if (!this.mode) throw Error("Escolha o modo de jogo antes de começar.")
       if (type === "restart") this.reset()
-      if (this.players.length < 3 || this.players.some(p => !p.online)) {
+      if (this.active.length < 3) {
         if (type === "restart") return
-        throw Error("Aguarde pelo menos 3 pessoas e todos se conectarem.")
+        throw Error("Aguarde pelo menos 3 pessoas conectadas.")
       }
       this.beginRound()
       return
@@ -192,43 +275,14 @@ export class Room {
         if (!card) throw Error("Escolha uma carta da sua mão.")
         return card
       })
-      const participants = this.players.filter(player => player !== this.judge)
-      if (participants.every(player => player.answer.length)) {
-        this.entries = shuffle(participants)
-        this.history.push({
-          round: this.round,
-          judge: this.judge?.name,
-          entries: this.entries.map(player => ({
-            name: player.name, prompt: this.prompt!.text,
-            answers: player.answer.map(card => card.text), winner: false,
-          })),
-        })
-        this.phase = "vote"
-        for (const bot of this.players) {
-          if (!bot.bot || (this.judge && bot !== this.judge)) continue
-          const options = this.entries.filter(entry => entry !== bot)
-          const target = this.favorHost ? this.players[0] : options[Math.floor(Math.random() * options.length)]
-          this.act(bot, { type: "vote", choice: this.entries.indexOf(target) })
-        }
-      }
+      this.advance()
       return
     }
     if (type === "vote" && this.phase === "vote" && p.vote === undefined && (!this.judge || p === this.judge)) {
       if (typeof choice !== "number" || !Number.isInteger(choice) || !this.entries[choice] || this.entries[choice] === p)
         throw Error("Escolha uma resposta de outra pessoa.")
       p.vote = choice
-      if (this.judge || this.players.every(player => player.vote !== undefined)) {
-        const scores = this.entries.map((_, i) => this.players.filter(player => player.vote === i).length)
-        const high = Math.max(...scores)
-        this.winners = this.entries.filter((_, i) => scores[i] === high)
-        this.history.at(-1)!.entries.forEach((entry, i) => {
-          entry.votes = scores[i]
-          entry.winner = entry.votes === high
-        })
-        for (const winner of this.winners) winner.points++
-        if (!this.unlimited && this.winners.some(w => w.points >= 5)) this.finish()
-        else this.phase = "result"
-      }
+      this.advance()
       return
     }
     throw Error("Essa ação não está disponível agora.")
@@ -240,10 +294,10 @@ export class Room {
       code: this.code, mode: this.mode, unlimited: this.unlimited, phase: this.phase, round: this.round,
       history: this.phase === "end" ? this.history : undefined,
       standings: this.phase === "end" ? this.standings : undefined,
-      party: this.party, name: me?.name, host: !!me && me === this.players[0], judge: this.judge?.name,
-      dev: this.dev && me && me === this.players[0] ? { favorHost: this.favorHost } : undefined,
+      party: this.party, name: me?.name, host: !!me && me === this.host, judge: this.judge?.name,
+      dev: this.dev && me && me === this.host ? { favorHost: this.favorHost } : undefined,
       players: this.players.map(p => ({
-        name: p.name, points: p.points, online: p.online, bot: p.bot || undefined,
+        name: p.name, points: p.points, online: p.online, away: p.away, host: p === this.host, bot: p.bot || undefined,
         ready: this.phase === "play" ? !!p.answer.length : this.phase === "vote" && p.vote !== undefined,
       })),
       prompt: this.prompt?.text,

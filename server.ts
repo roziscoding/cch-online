@@ -6,6 +6,10 @@ type Connection = ServerWebSocket<{ session?: Session }>
 const rooms = new Map<string, Room>()
 const sockets = new Map<Player, Connection>()
 const screens = new Map<Room, Set<Connection>>()
+const graceTimers = new Map<Player, Timer>()
+const cleanupTimers = new Map<Room, Timer>()
+const emptyRoomLifetime = 45_000
+const abandonedGameLifetime = 30 * 60_000
 const tvBrowser = /(?:smart|android|google|apple|fire|webos)[ _-]?tv|hbbtv|netcast|web0s|\b(?:BRAVIA|Viera|CrKey|TV Safari)\b|\bTV;\s*(?:Linux|Tizen)|\bAndroid\b.*\bAFT[A-Z0-9]+\b/i
 
 function broadcast(room: Room) {
@@ -24,6 +28,20 @@ function remove(room: Room, player: Player) {
   room.leave(player)
   if (room.players.length || screens.has(room)) broadcast(room)
   else rooms.delete(room.code)
+  scheduleCleanup(room)
+}
+
+/** Sem ninguém conectado, a partida ainda espera um tempo antes de ser descartada. */
+function scheduleCleanup(room: Room) {
+  clearTimeout(cleanupTimers.get(room))
+  cleanupTimers.delete(room)
+  if (!rooms.has(room.code) || screens.has(room) || room.players.some(p => sockets.has(p))) return
+  const timer = setTimeout(() => {
+    cleanupTimers.delete(room)
+    rooms.delete(room.code)
+  }, room.players.length ? abandonedGameLifetime : emptyRoomLifetime)
+  timer.unref()
+  cleanupTimers.set(room, timer)
 }
 
 function detach(room: Room, ws: Connection) {
@@ -31,11 +49,7 @@ function detach(room: Room, ws: Connection) {
   viewers?.delete(ws)
   if (viewers?.size) return
   screens.delete(room)
-  if (!room.players.length) {
-    setTimeout(() => {
-      if (!room.players.length && !screens.has(room) && rooms.get(room.code) === room) rooms.delete(room.code)
-    }, 45000).unref()
-  }
+  scheduleCleanup(room)
 }
 
 function createCode() {
@@ -47,7 +61,7 @@ function createCode() {
   return code
 }
 
-export function serve(port: number) {
+export function serve(port: number, grace = 45_000) {
   const dev = Bun.env.DEV_MODE === "true"
   const publicUrl = Bun.env.PUBLIC_URL?.trim() || undefined
   if (publicUrl && !["http:", "https:"].includes(new URL(publicUrl).protocol)) {
@@ -119,6 +133,7 @@ export function serve(port: number) {
             const viewers = screens.get(room) ?? new Set<Connection>()
             viewers.add(ws)
             screens.set(room, viewers)
+            scheduleCleanup(room)
             ws.send(JSON.stringify({ screen: true, code: room.code, publicUrl }))
             ws.send(JSON.stringify({ state: room.view() }))
             return
@@ -133,13 +148,16 @@ export function serve(port: number) {
               previous.data.session = undefined
               previous.close(4001)
             }
-            player.online = true
+            room.reconnect(player)
           } else if (["create", "join"].includes(msg.type) && typeof msg.name === "string") {
             player = room.join(msg.name.trim())
             rooms.set(room.code, room)
           } else throw Error("Pedido inválido.")
           ws.data.session = { room, player }
           sockets.set(player, ws)
+          clearTimeout(graceTimers.get(player))
+          graceTimers.delete(player)
+          scheduleCleanup(room)
           ws.send(JSON.stringify({ token: player.token, code: room.code, publicUrl }))
           broadcast(room)
         } catch (error) {
@@ -155,9 +173,15 @@ export function serve(port: number) {
         sockets.delete(player)
         player.online = false
         broadcast(room)
-        setTimeout(() => {
-          if (!player.online && room.players.includes(player)) remove(room, player)
-        }, 45000).unref()
+        scheduleCleanup(room)
+        const timer = setTimeout(() => {
+          graceTimers.delete(player)
+          if (!room.players.includes(player)) return
+          room.skip(player)
+          broadcast(room)
+        }, grace)
+        timer.unref()
+        graceTimers.set(player, timer)
       },
     },
   })
