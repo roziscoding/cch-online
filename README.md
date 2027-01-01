@@ -91,7 +91,7 @@ PUBLIC_URL=https://jogo.example.com docker compose up -d --build
 | `DEV_MODE` | `false` | Ativa os controles de bots para anfitriões com Bun ou Compose de desenvolvimento. |
 
 > [!IMPORTANT]
-> As salas ficam na memória de uma única instância. Reiniciar o servidor encerra as partidas. Se apenas o jogador perder a conexão, a vaga fica reservada por 45 segundos.
+> As salas ficam na memória de uma única instância. Reiniciar o servidor encerra as partidas. Se um jogador perder a conexão, a vaga, a mão e os pontos ficam guardados: a partida espera 45 segundos, segue sem ele e o aceita de volta a qualquer momento, na mesma aba ou entrando pelo código com o mesmo apelido. Uma partida sem ninguém conectado é descartada após 30 minutos.
 
 ## Baralho e créditos
 
