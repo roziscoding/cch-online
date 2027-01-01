@@ -8,6 +8,7 @@ const invite = new URL(window.location.href).searchParams.get("sala")?.toUpperCa
 let invitedCode = /^[A-HJ-NP-Z2-9]{5}$/.test(invite ?? "") ? invite : ""
 let socket, state, selected = [], joining = !!invitedCode
 let inviteUrl, qr
+let retryTimer, watchdog, replaced = false
 const escape = text => String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
 const send = message => {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
@@ -15,8 +16,15 @@ const send = message => {
 }
 
 function connect() {
-  socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws")
-  socket.onopen = () => {
+  clearTimeout(retryTimer)
+  clearTimeout(watchdog)
+  const previous = socket
+  const ws = socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws")
+  previous?.close()
+  watchdog = setTimeout(connect, 8000)
+  ws.onopen = () => {
+    if (ws !== socket) return
+    clearTimeout(watchdog)
     status.textContent = ""
     if (screenMode) {
       send({ type: "screen", code: state?.code ?? invite })
@@ -25,8 +33,11 @@ function connect() {
     const saved = JSON.parse(sessionStorage.getItem("room") || "null")
     if (saved && (!invitedCode || saved.code === invitedCode)) send({ type: "resume", ...saved })
   }
-  socket.onmessage = event => {
+  ws.onmessage = event => {
+    if (ws !== socket) return
+    clearTimeout(watchdog)
     const data = JSON.parse(event.data)
+    if (data.pong) return
     status.textContent = data.error || ""
     if (screenMode && (data.expired || data.left)) {
       clearTimeout(tvTimer)
@@ -37,9 +48,10 @@ function connect() {
     }
     if (data.token || data.screen) {
       if (data.token) sessionStorage.setItem("room", JSON.stringify({ token: data.token, code: data.code }))
-      inviteUrl = new URL(data.publicUrl || window.location.origin)
-      inviteUrl.searchParams.set("sala", data.code)
-      qr = undefined
+      const url = new URL(data.publicUrl || window.location.origin)
+      url.searchParams.set("sala", data.code)
+      if (url.href !== inviteUrl?.href) qr = undefined
+      inviteUrl = url
       if (data.screen) {
         history.replaceState(null, "", "/party?sala=" + data.code)
       } else if (invitedCode) {
@@ -56,6 +68,7 @@ function connect() {
     if (data.state) {
       const next = data.state
       if (!screenMode && (state?.round !== next.round || next.played.length)) selected = [...next.played]
+      else if (!screenMode) selected = selected.filter(id => next.hand.some(c => c.id === id))
       const changed = state?.phase !== next.phase || next.round !== state?.round
       if (changed && screenMode) {
         clearTimeout(tvTimer)
@@ -67,15 +80,28 @@ function connect() {
       if (changed) window.scrollTo(0, 0)
     }
   }
-  socket.onclose = event => {
+  ws.onclose = event => {
+    if (ws !== socket) return
+    clearTimeout(watchdog)
     if (event.code === 4001) {
+      replaced = true
       sessionStorage.removeItem("room")
       status.textContent = "Sala aberta em outra aba. Recarregue para voltar ao início."
       return
     }
-    status.textContent = "Reconectando… Sua vaga fica reservada por 45 segundos."
-    setTimeout(connect, 1200)
+    status.textContent = state && !screenMode ? "Reconectando… Sua vaga e seus pontos estão guardados." : "Reconectando…"
+    retryTimer = setTimeout(connect, 1200)
   }
+}
+
+// O navegador suspende a página em segundo plano, e a conexão pode morrer sem aviso.
+// Ao voltar, reconecta na hora ou confirma que o servidor ainda responde.
+function checkConnection() {
+  if (replaced || document.hidden || socket.readyState === WebSocket.CONNECTING) return
+  if (socket.readyState !== WebSocket.OPEN) return connect()
+  send({ type: "ping" })
+  clearTimeout(watchdog)
+  watchdog = setTimeout(connect, 4000)
 }
 
 const art = `<svg class="art" viewBox="0 0 470 205" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -131,7 +157,7 @@ function home(name = "") {
     </form>
   </section>`
   const form = app.querySelector("form")
-  form.elements.name.value = name
+  form.elements.name.value = name || localStorage.getItem("name") || ""
   if (joining && invitedCode) form.elements.name.focus()
   form.onsubmit = event => {
     event.preventDefault()
@@ -141,6 +167,7 @@ function home(name = "") {
       return
     }
     const values = Object.fromEntries(new FormData(form))
+    localStorage.setItem("name", values.name.trim())
     send({ type: joining ? "join" : "create", ...values, unlimited: values.unlimited === "on", code: values.code?.trim().toUpperCase() })
   }
 }
@@ -154,13 +181,12 @@ function combination(prompt, answers) {
 
 function table() {
   const { phase, host, players, judge, name, prompt, hand, count, played, entries, voted } = state
-  const missing = 3 - players.length
-  const offline = players.filter(p => !p.online)
-  const waiting = missing > 0 || offline.length > 0
+  const missing = 3 - players.filter(p => !p.away).length
+  const shortage = missing > 0 && phase !== "lobby" ?
+    `<p role="status"><b>${missing === 1 ? "Falta 1 pessoa" : `Faltam ${missing} pessoas`} para continuar.</b> Quem caiu pode voltar com o mesmo apelido, e novas pessoas podem entrar pelo código ${state.code}.</p>` : ""
   const pending = []
   if (!state.mode) pending.push("Escolha o modo de jogo acima.")
   if (missing > 0) pending.push(missing === 1 ? "Falta 1 jogador." : `Faltam ${missing} jogadores.`)
-  if (offline.length) pending.push(`Aguardando reconexão de ${offline.map(p => escape(p.name)).join(", ")}.`)
   if (phase === "lobby") return `<h2>Chame a galera</h2>
     <p>Escaneie o QR Code ou use o código da sala.</p>
     <div class="invite">
@@ -180,16 +206,16 @@ function table() {
       <p role="status"><b>${players.length} de 12 jogadores</b>${pending.length ? `<br>${pending.join(" ")}` : " · Tudo pronto!"}</p>
       <button class="primary" data-action="start" ${pending.length ? "disabled" : ""}>Começar partida →</button>` :
       !players.length ? "A primeira pessoa a entrar será anfitriã." :
-      !state.mode ? `Aguardando ${escape(players[0].name)} escolher o modo no celular…` : "Aguardando o início da partida…"}`
+      !state.mode ? `Aguardando ${escape(players.find(p => p.host).name)} escolher o modo no celular…` : "Aguardando o início da partida…"}`
   if (phase === "play") {
     if (screenMode) {
       const ready = players.filter(p => p.ready).length
       return `<div class="black">${escape(prompt)}</div>
-        <h3>${ready} de ${players.length - (judge ? 1 : 0)} respostas enviadas</h3>`
+        <h3>${ready} de ${players.filter(p => p.name !== judge && (p.ready || !p.away)).length} respostas enviadas</h3>${shortage}`
     }
     const answers = selected.map(id => hand.find(c => c.id === id).text)
     const question = `<div class="black">${combination(prompt, answers)}</div>`
-    if (judge === name || played.length) return question + `<h3>${judge === name ? "Você é o juiz" : "Resposta enviada!"}</h3>Aguardando as outras respostas…`
+    if (judge === name || played.length) return question + `<h3>${judge === name ? "Você é o juiz" : "Resposta enviada!"}</h3>Aguardando as outras respostas…${shortage}`
     return question + `<div class="row"><b>Escolha ${count} carta${count > 1 ? "s em ordem" : ""}</b>
       <button class="primary" data-action="play" ${selected.length === count ? "" : "disabled"}>Enviar (${selected.length}/${count})</button></div>
       <div class="hand">${hand.map(c => {
@@ -228,9 +254,10 @@ function table() {
         judge ? (e.winner ? "★ " : "") + escape(e.name) :
         (e.winner ? "Resposta vencedora" : escape(e.name)) + " · " + e.votes + (e.votes === 1 ? " voto" : " votos")}</small>
     </${screenMode ? "div" : "button"}>`).join("")}</div>
+    ${shortage}
     ${phase === "result" ? host ? `<div class="round-actions">
       ${state.unlimited ? '<button data-action="finish">Encerrar partida</button>' : ""}
-      <button class="primary" data-action="next" ${waiting ? "disabled" : ""}>Próxima rodada →</button>
+      <button class="primary" data-action="next" ${missing > 0 ? "disabled" : ""}>Próxima rodada →</button>
     </div>` : "Aguardando a próxima rodada…" : ""}`
 }
 
@@ -374,13 +401,17 @@ function render() {
         ${state.phase === "lobby" ? `<button data-action="addBot" ${state.players.length >= 12 ? "disabled" : ""}>+ Adicionar bot</button>` : ""}
         <button data-action="favorHost" aria-pressed="${state.dev.favorHost}">${state.dev.favorHost ? "✓ " : ""}Votar em mim</button>
       </fieldset>` : ""}
-      ${state.players.map((p, i) => `<div class="row person"><span>${escape(p.name)}${p.bot ? " (bot)" : p.name === state.name ? " (você)" : ""}
-        <small>${!p.online ? "Reconectando…" : p.name === state.judge ? "Juiz" : p.ready ? "✓ Pronto" : i === 0 ? "Anfitrião" : ""}</small></span><b>${p.points}</b></div>`).join("")}
+      ${state.players.map(p => `<div class="row person"><span>${escape(p.name)}${p.bot ? " (bot)" : p.name === state.name ? " (você)" : ""}
+        <small>${!p.online ? p.away ? "Ausente" : "Reconectando…" : p.name === state.judge ? "Juiz" : p.ready ? "✓ Pronto" : p.host ? "Anfitrião" : ""}</small></span><b>${p.points}</b></div>`).join("")}
+      ${state.phase === "lobby" ? "" : `<div class="corner">
+        <div id="qr" role="img" aria-label="QR Code para entrar na sala ${state.code}">${qr || ""}</div>
+        <div><strong>${state.code}</strong><small>Entre ou volte à partida</small></div>
+      </div>`}
     </aside>
     <article class="panel ${state.phase}">${table()}</article>
   </section>`
   if (screenMode) paginateTV()
-  if (state.phase === "lobby" && !qr) showInvite(app.querySelector("#qr"))
+  if (!qr) showInvite(app.querySelector("#qr"))
 }
 
 app.onchange = event => {
@@ -445,6 +476,11 @@ if (screenMode) {
   app.textContent = "Conectando a TV…"
 } else home()
 connect()
+document.addEventListener("visibilitychange", checkConnection)
+window.addEventListener("pageshow", event => {
+  if (event.persisted) checkConnection()
+})
+window.addEventListener("online", checkConnection)
 setInterval(() => {
-  if (socket.readyState === WebSocket.OPEN) send({ type: "ping" })
+  if (socket.readyState === WebSocket.OPEN) checkConnection()
 }, 20000)

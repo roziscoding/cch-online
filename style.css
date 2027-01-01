@@ -89,6 +89,10 @@ aside [aria-pressed=true] { background:var(--yellow) }
 .invite-actions [data-action=share]:hover { background:#f0ebff; color:var(--purple) }
 #qr { width:min(210px,100%); aspect-ratio:1; display:grid; place-items:center; background:white; border:2px solid; border-radius:14px; overflow:hidden }
 #qr svg { display:block; width:100%; shape-rendering:crispEdges }
+.corner { display:flex; align-items:center; gap:14px; border-top:1px solid #ddd; padding-top:14px }
+.corner > :last-child { min-width:0 }
+.corner #qr { width:104px; flex:none; border-radius:8px }
+.corner strong { font-size:22px; font-weight:1000; letter-spacing:.06em }
 .code { font-size:clamp(32px,6vw,68px); font-weight:1000; letter-spacing:.08em; background:var(--yellow); padding:20px 32px; border:3px dashed }
 .code small { color:inherit; font-weight:bold }
 .hand,.entries { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr)); gap:12px }
@@ -179,6 +183,10 @@ body.party { height:100vh; height:100dvh; min-height:0; overflow:hidden; padding
 .party h2 { font-size:5.4vmin }
 .party .code { background:var(--yellow); border-radius:14px; font-size:10vmin; padding:2vmin }
 .party #qr { width:36vmin }
+.party .corner { flex-wrap:wrap; gap:1.2vmin 1.5vmin; padding-top:1.2vmin }
+.party .corner > :last-child { flex:1 1 13vmin }
+.party .corner #qr { width:19vmin }
+.party .corner strong { font-size:3.6vmin }
 .party .play { text-align:center }
 .party .play .black { padding:5vmin; font-size:6vmin }
 .party .entries { gap:1.8vmin; grid-template-columns:repeat(auto-fit,minmax(30%,1fr)) }
